@@ -1,0 +1,139 @@
+import 'reflect-metadata';
+import { CacheModule } from '@nestjs/cache-manager';
+import { MailModule } from '@draupnir/modules/commons/mail/mail.module';
+import { RedisModule } from '@draupnir/modules/commons/redis/redis.module';
+import { MiddlewareConsumer, Module, NestModule, OnModuleInit, RequestMethod } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { DiscoveryModule, DiscoveryService, MetadataScanner, Reflector } from '@nestjs/core';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { AuthModule } from '@draupnir/modules/auth/auth.module';
+import * as session from 'express-session';
+import { LoggerModule } from 'nestjs-pino';
+import * as passport from 'passport';
+import { SnakeNamingStrategy } from 'typeorm-naming-strategies';
+import { AssetsModule } from './assets/assets.module';
+import { OrganizationsModule } from './organizations/organizations.module';
+import { UserModule } from './users/user.module';
+import { ProfileModule } from './profile/profile.module';
+import { RbacModule } from './rbac/rbac.module';
+import { EngagementsModule } from './engagements/engagements.module';
+import { FindingsModule } from './findings/findings.module';
+import { ServiceCategoriesModule } from './service-categories/service-categories.module';
+import { PERMISSION_CODES_META } from './rbac/permission.decorator';
+import { apiPermissionToDbCode } from './rbac/rbac.guard';
+import { RoleService } from './rbac/role.service';
+import { TransportSingleOptions } from 'pino';
+import { BullModule } from '@nestjs/bullmq';
+import { GithubModule } from './github/github.module';
+import { GitlabModule } from './gitlab/gitlab.module';
+import { RepositoryModule } from './repository/repository.module';
+import { ApiKeyModule } from './api-key/api-key.module';
+
+@Module({
+  imports: [
+    LoggerModule.forRootAsync({
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: (configService: ConfigService) => {
+        const env = configService.get<string>('NODE_ENV', 'development');
+        let transport: TransportSingleOptions;
+
+        if (env !== 'production') {
+          transport = {
+            target: 'pino-pretty',
+            options: { colorize: true, singleLine: true },
+          };
+        } else {
+          transport = {
+            target: 'pino/file',
+            options: { destination: 'logs/app.log', singleLine: true, mkdir: true },
+          };
+        }
+        return {
+          pinoHttp: { transport: { ...transport, level: env !== 'production' ? 'debug' : 'info' } },
+        };
+      },
+    }),
+    DiscoveryModule,
+    ConfigModule.forRoot({ isGlobal: true }),
+    RedisModule.forRootAsync(),
+    BullModule.forRootAsync({
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: (configService: ConfigService) => ({
+        connection: {
+          host: configService.get<string>('REDIS_HOST', 'localhost'),
+          port: configService.get<number>('REDIS_PORT', 6379),
+          password: configService.get<string>('REDIS_PASSWORD') || undefined,
+        },
+      }),
+    }),
+    TypeOrmModule.forRootAsync({
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: (configService: ConfigService) => ({
+        type: 'postgres',
+        url: configService.get<string>('DATABASE_URL'),
+        // Allow nested subfolders under src/entities (e.g. src/entities/policy/*.entity.ts)
+        entities: [__dirname + '/../**/entities/**/*.entity.{ts,js}'],
+        namingStrategy: new SnakeNamingStrategy(),
+        synchronize: false,
+      }),
+    }),
+    CacheModule.register({ isGlobal: true }),
+    MailModule,
+    AuthModule,
+    ApiKeyModule,
+    UserModule,
+    AssetsModule,
+    OrganizationsModule,
+    ProfileModule,
+    RbacModule,
+    EngagementsModule,
+    FindingsModule,
+    ServiceCategoriesModule,
+    RepositoryModule,
+    GithubModule,
+    GitlabModule,
+  ],
+  controllers: [],
+})
+export class AppModule implements NestModule, OnModuleInit {
+  constructor(
+    private discoveryService: DiscoveryService,
+    private readonly reflector: Reflector,
+    private readonly metadataScanner: MetadataScanner,
+    private readonly roleService: RoleService,
+  ) {}
+
+  async onModuleInit() {
+    const dbCodes = new Set<string>();
+    const controllers = this.discoveryService.getControllers();
+    for (const wrapper of controllers) {
+      const instance = wrapper.instance as object;
+      const methodNames = this.metadataScanner.getAllMethodNames(instance);
+      for (const methodName of methodNames) {
+        const codes = this.reflector.get<string[]>(PERMISSION_CODES_META, instance[methodName]);
+        if (codes?.length) {
+          codes.forEach((apiCode) => dbCodes.add(apiPermissionToDbCode(apiCode)));
+        }
+      }
+    }
+    await this.roleService.initPermissionsByCodes([...dbCodes]);
+  }
+
+  configure(consumer: MiddlewareConsumer): void {
+    consumer
+      .apply(
+        session({
+          secret: 'my-secret',
+          resave: false,
+          saveUninitialized: false,
+          cookie: { secure: false },
+        }),
+        passport.initialize(),
+        passport.session(),
+      )
+      .forRoutes({ path: '/auth', method: RequestMethod.ALL });
+  }
+}
